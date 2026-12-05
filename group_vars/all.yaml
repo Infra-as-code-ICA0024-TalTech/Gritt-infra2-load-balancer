@@ -1,0 +1,6 @@
+ssh_port: 2222
+ansible_port: "{{ ssh_port }}"
+ansible_user: ubuntu
+ssh_public_keys:
+  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILjFNXx90FCkiJseseLygX4PXCsiLgY2JJUl4KyrCjWp germanritt@Germans-MacBook-Air.local
+  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOyRqIfv1XGp2gfgNNMy2ifqUiD+3sEImUpyI+gBjGep your-email@example.com

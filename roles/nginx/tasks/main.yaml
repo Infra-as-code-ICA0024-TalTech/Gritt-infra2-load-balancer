@@ -1,0 +1,60 @@
+---
+- name: Install nginx and apache2-utils
+  ansible.builtin.apt:
+    name:
+      - nginx
+      - apache2-utils
+    state: present
+
+- name: Check Prometheus basic auth credentials
+  ansible.builtin.command:
+    cmd: "htpasswd -vi /etc/nginx/.htpasswd {{ prometheus_user | quote }}"
+    stdin: "{{ prometheus_password }}"
+  register: htpasswd_check
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: inventory_hostname in groups['prometheus_servers']
+
+- name: Create or update Prometheus basic auth file
+  ansible.builtin.command:
+    cmd: "htpasswd -ciB /etc/nginx/.htpasswd {{ prometheus_user | quote }}"
+    stdin: "{{ prometheus_password }}"
+  no_log: true
+  when:
+    - inventory_hostname in groups['prometheus_servers']
+    - htpasswd_check.rc != 0
+
+- name: Set permissions on Prometheus basic auth file
+  ansible.builtin.file:
+    path: /etc/nginx/.htpasswd
+    owner: root
+    group: www-data
+    mode: '0640'
+  when: inventory_hostname in groups['prometheus_servers']
+
+- name: Configure nginx
+  ansible.builtin.template:
+    src: default.j2
+    dest: /etc/nginx/sites-enabled/default
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart nginx
+
+- name: Start nginx
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+
+- name: install prometheus nginx exporter
+  ansible.builtin.apt:
+    name: prometheus-nginx-exporter
+    state: present
+
+- name: start prometheus nginx exporter
+  ansible.builtin.service:
+    name: prometheus-nginx-exporter
+    state: started
+    enabled: true

@@ -1,0 +1,68 @@
+- name: Add Grafana GPG key
+  ansible.builtin.apt_key:
+    url: https://apt.grafana.com/gpg-full.key
+    state: present
+
+- name: Add Grafana APT repository
+  ansible.builtin.apt_repository:
+    repo: deb https://apt.grafana.com stable main
+    filename: grafana
+    state: present
+
+- name: Install Grafana
+  ansible.builtin.apt:
+    name: grafana
+    state: present
+
+- name: grafana reverse proxy config apply
+  ansible.builtin.template:
+    src: grafana.ini.j2
+    dest: /etc/grafana/grafana.ini
+    mode: "0640"
+    owner: root
+    group: grafana
+  no_log: true
+  notify: restart grafana
+
+- name: set prometheus in grafana as default datasource
+  ansible.builtin.template:
+    src: sample.yaml.j2
+    dest: /etc/grafana/provisioning/datasources/sample.yaml
+    mode: "0640"
+    owner: root
+    group: grafana
+  no_log: true
+  notify: restart grafana
+
+- name: Create dashboards folder
+  ansible.builtin.file:
+    path: /var/lib/grafana/dashboards
+    state: directory
+    owner: root
+    group: grafana
+    mode: "0755"
+
+- name: copy dashboards
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /var/lib/grafana/dashboards/{{ item }}
+    owner: root
+    group: grafana
+    mode: "0644"
+  loop:
+    - main.json
+
+- name: dashboard provider config
+  ansible.builtin.template:
+    src: dashboards.yaml.j2
+    dest: /etc/grafana/provisioning/dashboards/default.yaml
+    owner: root
+    group: grafana
+    mode: "0640"
+  notify: restart grafana
+
+- name: Start and enable Grafana
+  ansible.builtin.service:
+    name: grafana-server
+    state: started
+    enabled: true

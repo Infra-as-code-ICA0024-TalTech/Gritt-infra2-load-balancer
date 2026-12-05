@@ -1,0 +1,26 @@
+acl corpnets {
+{% for network in allowed_networks %}
+        {{ network }};
+{% endfor %}
+};
+
+options {
+    directory "/var/cache/bind";
+
+    forwarders {
+{% for forwarder in dns_forwarders %}
+        {{ forwarder }};
+{% endfor %}
+    };
+    allow-query { corpnets; };
+    recursion yes;
+    dnssec-validation auto;
+    listen-on-v6 { any; };
+};
+statistics-channels {
+  inet 127.0.0.1 port 8053 allow { 127.0.0.1; };
+};
+zone "{{ master_zone }}" {
+    type primary;
+    file "/var/cache/bind/db.{{ master_zone }}";
+};

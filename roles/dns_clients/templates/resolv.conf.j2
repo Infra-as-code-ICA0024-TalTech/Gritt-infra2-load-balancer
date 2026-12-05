@@ -1,0 +1,4 @@
+{% for host in groups['dns_servers'] %}
+nameserver {{ hostvars[host]['ansible_facts']['default_ipv4']['address'] }}
+{% endfor %}
+search {{ master_zone }}

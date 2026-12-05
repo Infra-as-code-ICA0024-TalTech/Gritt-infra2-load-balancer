@@ -1,0 +1,166 @@
+---
+- name: Verify base services and internal DNS on all servers
+  hosts: all
+  tasks:
+    - name: Check SSH and node exporter services are active
+      ansible.builtin.command: "systemctl is-active {{ item }}"
+      loop:
+        - ssh
+        - prometheus-node-exporter
+      changed_when: false
+
+    - name: Verify internal DNS resolves all servers
+      ansible.builtin.command: "getent hosts {{ item }}.{{ master_zone }}"
+      loop: "{{ groups['all'] }}"
+      changed_when: false
+
+- name: Verify database and DNS services
+  hosts: db_servers
+  tasks:
+    - name: Check bind9, mysql, and exporters are active
+      ansible.builtin.command: "systemctl is-active {{ item }}"
+      loop:
+        - bind9
+        - mysql
+        - prometheus-bind-exporter
+        - prometheus-mysqld-exporter
+      changed_when: false
+
+    - name: Check MySQL is listening on port 3306
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 3306
+        timeout: 5
+
+- name: Verify web application, HAProxy, and database connectivity
+  hosts: web_servers
+  tasks:
+    - name: Check docker, haproxy, nginx, and exporters are active
+      ansible.builtin.command: "systemctl is-active {{ item }}"
+      loop:
+        - docker
+        - haproxy
+        - prometheus-haproxy-exporter
+        - nginx
+        - prometheus-nginx-exporter
+      changed_when: false
+
+    - name: Check AGAMA container ports and HAProxy port 88 are listening
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ item }}"
+        timeout: 15
+      loop: "{{ ([88] + (range(8001, 8001 + agama_containers) | list)) }}"
+
+    - name: Check web server can reach MySQL via internal DNS
+      ansible.builtin.wait_for:
+        host: "{{ mysql_host }}"
+        port: 3306
+        timeout: 5
+
+    - name: Check AGAMA HTTP endpoint via Nginx + HAProxy returns 200
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/"
+        status_code: 200
+      delegate_to: localhost
+      become: false
+
+- name: Verify Prometheus monitoring and authentication
+  hosts: prometheus_servers
+  tasks:
+    - name: Check prometheus, nginx, and nginx exporter are active
+      ansible.builtin.command: "systemctl is-active {{ item }}"
+      loop:
+        - prometheus
+        - nginx
+        - prometheus-nginx-exporter
+      changed_when: false
+
+    - name: Wait for Prometheus to listen on port 9090
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 9090
+        timeout: 30
+
+    - name: Verify unauthenticated Prometheus access is rejected with 401
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/prometheus/-/healthy"
+        status_code: 401
+      delegate_to: localhost
+      become: false
+
+    - name: Check authenticated Prometheus health endpoint returns 200
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/prometheus/-/healthy"
+        url_username: "{{ prometheus_user }}"
+        url_password: "{{ prometheus_password }}"
+        force_basic_auth: true
+        status_code: 200
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Wait for all Prometheus scrape targets to be up
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/prometheus/api/v1/targets"
+        url_username: "{{ prometheus_user }}"
+        url_password: "{{ prometheus_password }}"
+        force_basic_auth: true
+        return_content: true
+      delegate_to: localhost
+      become: false
+      no_log: true
+      register: prom_targets
+      retries: 6
+      delay: 5
+      until:
+        - prom_targets.status == 200
+        - prom_targets.json.status == 'success'
+        - prom_targets.json.data.activeTargets | length > 0
+        - prom_targets.json.data.activeTargets | selectattr('health', 'ne', 'up') | list | length == 0
+
+- name: Verify Grafana dashboard server and authentication
+  hosts: grafana_servers
+  tasks:
+    - name: Check grafana-server, nginx, and nginx exporter are active
+      ansible.builtin.command: "systemctl is-active {{ item }}"
+      loop:
+        - grafana-server
+        - nginx
+        - prometheus-nginx-exporter
+      changed_when: false
+
+    - name: Wait for Grafana to listen on port 3000
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 3000
+        timeout: 60
+
+    - name: Check Grafana health endpoint returns 200
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/grafana/api/health"
+        status_code: 200
+      delegate_to: localhost
+      become: false
+      register: grafana_health
+      retries: 10
+      delay: 3
+      until: grafana_health.status == 200
+
+    - name: Verify anonymous Grafana access is rejected with 401
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/grafana/api/org"
+        status_code: 401
+      delegate_to: localhost
+      become: false
+
+    - name: Verify authenticated Grafana API access returns 200
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/grafana/api/org"
+        url_username: "{{ grafana_admin_user }}"
+        url_password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        status_code: 200
+      delegate_to: localhost
+      become: false
+      no_log: true

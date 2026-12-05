@@ -1,0 +1,49 @@
+---
+- name: Create directory for agama app
+  ansible.builtin.file:
+    path: /opt/agama
+    state: directory
+    mode: '0755'
+
+- name: Download AGAMA files
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/hudolejev/agama/main/{{ item }}"
+    dest: "/opt/agama/{{ item }}"
+  loop:
+    - agama.py
+    - Dockerfile
+
+- name: Build Agama Docker image
+  community.docker.docker_image:
+    name: agama
+    source: build
+    build:
+      path: /opt/agama
+
+- name: Start Agama containers
+  community.docker.docker_container:
+    name: "agama{{ item }}"
+    image: agama
+    published_ports:
+      - "{{ 8000 + item }}:8000"
+    env:
+      AGAMA_DATABASE_URI: "mysql+pymysql://{{ mysql_user }}:{{ mysql_password }}@{{ mysql_host }}/{{ mysql_database }}"
+    state: started
+    restart_policy: unless-stopped
+  loop: "{{ range(1, agama_containers + 1) | list }}"
+  no_log: true
+
+- name: Get existing containers
+  community.docker.docker_host_info:
+    containers: true
+    containers_all: true
+  register: docker_info
+
+- name: Remove extra Agama containers
+  community.docker.docker_container:
+    name: "{{ item.Names[0] | regex_replace('^/', '') }}"
+    state: absent
+  loop: "{{ docker_info.containers }}"
+  when:
+    - item.Image == 'agama'
+    - (item.Names[0] | regex_replace('^/', '')) not in (range(1, agama_containers + 1) | map('regex_replace', '^(.*)$', 'agama\\1') | list)

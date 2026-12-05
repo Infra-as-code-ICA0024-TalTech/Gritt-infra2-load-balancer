@@ -1,0 +1,30 @@
+- name: Update APT cache
+  ansible.builtin.apt:
+    update_cache: yes
+    cache_valid_time: 86400
+
+- name: Install main services for server
+  ansible.builtin.apt:
+    name:
+      - python3
+      - curl
+
+- name: Add my SSH key
+  ansible.posix.authorized_key:
+    user: ubuntu
+    key: "{{ item }}"
+  loop: "{{ ssh_public_keys }}"
+
+- name: SSH hardening
+  copy:
+    dest: /etc/ssh/sshd_config.d/10-hardening.conf
+    content: |
+      PermitRootLogin no
+      MaxAuthTries 3
+      PasswordAuthentication no
+      Port {{ ssh_port }}
+
+- name: Reload ssh
+  ansible.builtin.service:
+    name: ssh
+    state: reloaded

@@ -1,0 +1,4 @@
+# Set your own public IPv4 address (/32) for SSH access on port 2222.
+# Quick command from the repo root:
+#   echo "my_ip = \"$(curl -s https://checkip.amazonaws.com)/32\"" > terraform/terraform.tfvars
+my_ip = "203.0.113.10/32"

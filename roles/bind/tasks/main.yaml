@@ -1,0 +1,29 @@
+---
+- name: isntall bind
+  ansible.builtin.apt:
+    name: bind9
+    state: present
+
+- name: Start bind
+  ansible.builtin.service:
+    name: bind9
+    state: started
+    enabled: true
+
+- name: setup bind forwarder
+  ansible.builtin.template:
+    src: named.conf.options.j2
+    dest: /etc/bind/named.conf.options
+  no_log: true
+  notify: restart bind
+
+- name: Create master zone file
+  ansible.builtin.template:
+    src: master.zone.j2
+    dest: "/var/cache/bind/db.{{ master_zone }}"
+  notify: restart bind
+
+- name: install prometheus bind exporter
+  ansible.builtin.apt:
+    name: prometheus-bind-exporter
+    state: present
