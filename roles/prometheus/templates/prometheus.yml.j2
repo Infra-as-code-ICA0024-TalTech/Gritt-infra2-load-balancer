@@ -46,6 +46,7 @@ scrape_configs:
 {% for vm in groups["nginx_servers"] %}
         - {{ vm }}:9113
 {% endfor %}
+{% if groups["web_servers"] | length > 0 %}
 
   - job_name: haproxy
     static_configs:
@@ -53,4 +54,5 @@ scrape_configs:
 {% for vm in groups["web_servers"] %}
         - {{ vm }}:9101
 {% endfor %}
+{% endif %}
 

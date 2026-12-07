@@ -18,6 +18,9 @@
     state: started
     enabled: true
 
+- name: Apply mysql config before creating users
+  ansible.builtin.meta: flush_handlers
+
 - name: create mysql db
   community.mysql.mysql_db:
     name: "{{ mysql_database }}"

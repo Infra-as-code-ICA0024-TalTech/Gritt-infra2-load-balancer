@@ -1,20 +1,9 @@
 # =====================================================================
-# Creates a private network and one server per name in var.servers,
-# all from the newest golden AMI, then writes the Ansible inventory.
-#
-# Commands (run in this folder):
-#   terraform init     download providers (once, and after adding one)
-#   terraform plan     show what would change; changes nothing
-#   terraform apply    make the changes (asks for "yes")
-#   terraform destroy  delete everything this file created
+# Lab 2: AWS ALB + Auto Scaling Group (2–4 Web VMs with ProxySQL,
+# HAProxy, and Docker AGAMA) + 1 fixed DB server (db1) + 1 fixed
+# monitoring server (deploy1), all built from the Lab 1 golden AMI.
 # =====================================================================
 
-
-# ---------------------------------------------------------------------
-# 1. PROVIDERS
-# Plugins Terraform uses: "aws" calls the AWS API, "local" writes files
-# on your machine. "~> 6.0" = any 6.x version, never 7.0.
-# ---------------------------------------------------------------------
 terraform {
   required_providers {
     aws = {
@@ -28,17 +17,12 @@ terraform {
   }
 }
 
-# Every AWS resource below is created in this region.
-# Credentials come from ~/.aws/credentials or env vars, never this file.
 provider "aws" {
   region = "eu-north-1"
 }
 
-
 # ---------------------------------------------------------------------
-# 2. VARIABLES
-# Inputs you change without editing code. Values come from
-# terraform.tfvars (loaded automatically). No default = must be set.
+# 1. VARIABLES & LOCALS
 # ---------------------------------------------------------------------
 
 # Who may SSH in (e.g. "203.0.113.10/32"). Must not be open to 0.0.0.0/0.
@@ -51,85 +35,77 @@ variable "my_ip" {
   }
 }
 
-# SSH port is read from ../group_vars/all.yaml so Packer, Terraform, and Ansible share one value.
-locals {
-  ssh_port = yamldecode(file("${path.module}/../group_vars/all.yaml")).ssh_port
+# Passed by full_provision.sh from Ansible Vault (via TF_VAR_mysql_password).
+variable "mysql_password" {
+  type      = string
+  sensitive = true
 }
 
-# One server per name. The name becomes its Role tag and inventory group.
-# Add "batch" here, apply, and you get a new server + a [batch] group.
-variable "servers" {
+variable "fixed_servers" {
   type    = set(string)
-  default = ["web", "db", "deploy"]
+  default = ["db", "deploy"]
 }
 
+locals {
+  ssh_port   = yamldecode(file("${path.module}/../group_vars/all.yaml")).ssh_port
+  mysql_user = "agama"
+}
 
 # ---------------------------------------------------------------------
-# 3. DATA SOURCE: read something that already exists
-# Finds the newest AMI built by Packer. Terraform doesn't own it,
-# so terraform destroy never deletes it.
+# 2. DATA SOURCE: Lab 1 Golden AMI
 # ---------------------------------------------------------------------
+
 data "aws_ami" "golden" {
-  owners      = ["self"] # only AMIs from your own account
-  most_recent = true     # every Packer build matches; take the newest
+  owners      = ["self"]
+  most_recent = true
 
   filter {
-    name   = "name"                    # filter on the AMI's name
-    values = ["golden-image-German-*"] # Packer's ami_name; * = timestamp
+    name   = "name"
+    values = ["golden-image-German-*"]
   }
 }
+
 # ---------------------------------------------------------------------
-# 4. NETWORK
-# Your own private network instead of AWS's default VPC.
+# 3. NETWORK (2 Availability Zones required for AWS ALB + ASG)
 # ---------------------------------------------------------------------
 
-# The whole private network: 10.0.0.0 - 10.0.255.255.
-# AWS creates a main route table for it automatically.
 resource "aws_vpc" "main" {
   cidr_block = "10.0.0.0/16"
 }
 
-# One segment of the VPC. Servers get private IPs 10.0.1.x from here.
-# map_public_ip_on_launch: subnets you create give no public IP by
-# default; without one, Ansible on your laptop can't reach the servers.
-resource "aws_subnet" "main" {
+resource "aws_subnet" "public_a" {
   vpc_id                  = aws_vpc.main.id
   cidr_block              = "10.0.1.0/24"
+  availability_zone       = "eu-north-1a"
   map_public_ip_on_launch = true
 }
 
-# The router between your VPC and the internet.
+resource "aws_subnet" "public_b" {
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = "10.0.2.0/24"
+  availability_zone       = "eu-north-1b"
+  map_public_ip_on_launch = true
+}
+
 resource "aws_internet_gateway" "main" {
   vpc_id = aws_vpc.main.id
 }
 
-# Default route: everything not inside the VPC goes to the internet
-# gateway. Added to the VPC's main route table, which the subnet uses
-# automatically because it has no route table of its own.
 resource "aws_route" "internet" {
   route_table_id         = aws_vpc.main.main_route_table_id
   destination_cidr_block = "0.0.0.0/0"
   gateway_id             = aws_internet_gateway.main.id
 }
 
-
 # ---------------------------------------------------------------------
-# 5. FIREWALL (security group)
-# Stateful: replies to allowed traffic are always let back in.
+# 4. SECURITY GROUPS (Chained: Internet -> ALB SG -> Web SG)
 # ---------------------------------------------------------------------
-resource "aws_security_group" "servers" {
-  name   = "gritt-servers"
-  vpc_id = aws_vpc.main.id # a security group belongs to one VPC
 
-  # SSH on your custom port, from the addresses in my_ip.
-  ingress {
-    from_port   = local.ssh_port
-    to_port     = local.ssh_port
-    protocol    = "tcp"
-    cidr_blocks = [var.my_ip]
-  }
+# Public Application Load Balancer firewall
+resource "aws_security_group" "alb" {
+  name   = "gritt-alb-sg"
+  vpc_id = aws_vpc.main.id
 
-  # HTTP (nginx): public AGAMA app on web; authenticated Grafana and Prometheus on deploy.
   ingress {
     from_port   = 80
     to_port     = 80
@@ -137,17 +113,6 @@ resource "aws_security_group" "servers" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
-  # All traffic between servers that have this same security group.
-  # protocol "-1" = every protocol (ping too); ports must then be 0.
-  ingress {
-    from_port = 0
-    to_port   = 0
-    protocol  = "-1"
-    self      = true
-  }
-
-  # All outgoing traffic. Terraform removes AWS's default outgoing rule,
-  # so without this the servers can't reach the internet (apt fails).
   egress {
     from_port   = 0
     to_port     = 0
@@ -156,52 +121,284 @@ resource "aws_security_group" "servers" {
   }
 }
 
+# Auto-scaled Web VMs: HTTP ONLY from the ALB (chained SG), SSH ONLY from my_ip
+resource "aws_security_group" "web" {
+  name   = "gritt-web-sg"
+  vpc_id = aws_vpc.main.id
 
-# ---------------------------------------------------------------------
-# 6. SERVERS
-# One per name in var.servers: server["web"], ["db"], ["deploy"].
-# A newer golden AMI = these get replaced (-/+) on the next apply.
-# No key_name: your SSH keys are already baked into the AMI.
-# ---------------------------------------------------------------------
-resource "aws_instance" "server" {
-  for_each = var.servers
+  ingress {
+    from_port       = 80
+    to_port         = 80
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
 
-  ami                    = data.aws_ami.golden.id # newest golden AMI
-  instance_type          = "t3.micro"             # 2 vCPU, 1 GB RAM
-  subnet_id              = aws_subnet.main.id     # inside your subnet
-  vpc_security_group_ids = [aws_security_group.servers.id]
+  ingress {
+    from_port   = local.ssh_port
+    to_port     = local.ssh_port
+    protocol    = "tcp"
+    cidr_blocks = [var.my_ip]
+  }
 
-  tags = {
-    Name = each.key # name shown in the EC2 console
-    Role = each.key # for an Ansible dynamic inventory later
+  ingress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = [aws_vpc.main.cidr_block]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
   }
 }
 
+# Fixed backend servers (db1, deploy1): SSH from my_ip, HTTP for Grafana/Prometheus, internal VPC traffic
+resource "aws_security_group" "servers" {
+  name   = "gritt-servers-sg"
+  vpc_id = aws_vpc.main.id
+
+  ingress {
+    from_port   = local.ssh_port
+    to_port     = local.ssh_port
+    protocol    = "tcp"
+    cidr_blocks = [var.my_ip]
+  }
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = [aws_vpc.main.cidr_block]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
 
 # ---------------------------------------------------------------------
-# 7. ANSIBLE INVENTORY
-# Written to ../inventory once the servers have IPs, and rewritten
-# whenever the IPs change. Edit this template, never the file itself.
-# Hosts are named web1, db1, deploy1 (the course roles use names for DNS).
-# path.module = the folder this file is in.
+# 5. FIXED SERVERS (1 DB server: db1 + 1 Monitoring server: deploy1)
 # ---------------------------------------------------------------------
+
+resource "aws_instance" "server" {
+  for_each = var.fixed_servers
+
+  ami                    = data.aws_ami.golden.id
+  instance_type          = "t3.micro"
+  subnet_id              = aws_subnet.public_a.id
+  vpc_security_group_ids = [aws_security_group.servers.id]
+
+  metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "required"
+  }
+
+  root_block_device {
+    volume_type           = "gp3"
+    encrypted             = true
+    delete_on_termination = true
+  }
+
+  tags = {
+    Name = "${each.key}1"
+    Role = each.key
+  }
+}
+
+# ---------------------------------------------------------------------
+# 6. APPLICATION LOAD BALANCER (ALB + Target Group + Listener)
+# ---------------------------------------------------------------------
+
+resource "aws_lb" "web" {
+  name                       = "gritt-web-alb"
+  internal                   = false
+  load_balancer_type         = "application"
+  security_groups            = [aws_security_group.alb.id]
+  subnets                    = [aws_subnet.public_a.id, aws_subnet.public_b.id]
+  drop_invalid_header_fields = true
+  enable_deletion_protection = false
+}
+
+resource "aws_lb_target_group" "web" {
+  name                          = "gritt-web-tg"
+  port                          = 80
+  protocol                      = "HTTP"
+  vpc_id                        = aws_vpc.main.id
+  load_balancing_algorithm_type = "least_outstanding_requests"
+  deregistration_delay          = 30
+
+  health_check {
+    enabled             = true
+    path                = "/"
+    port                = "traffic-port"
+    protocol            = "HTTP"
+    matcher             = "200"
+    interval            = 15
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 2
+  }
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.web.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.web.arn
+  }
+}
+
+# ---------------------------------------------------------------------
+# 7. WEB LAUNCH TEMPLATE + AUTO SCALING GROUP (2 -> 4 Web VMs)
+# ---------------------------------------------------------------------
+
+resource "aws_launch_template" "web" {
+  name_prefix            = "gritt-web-"
+  image_id               = data.aws_ami.golden.id
+  instance_type          = "t3.micro"
+  vpc_security_group_ids = [aws_security_group.web.id]
+
+  metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "required"
+  }
+
+  block_device_mappings {
+    device_name = "/dev/sda1"
+    ebs {
+      volume_size           = 8
+      volume_type           = "gp3"
+      encrypted             = true
+      delete_on_termination = true
+    }
+  }
+
+  tag_specifications {
+    resource_type = "instance"
+    tags = {
+      Name = "web-asg"
+      Role = "web"
+    }
+  }
+
+  tag_specifications {
+    resource_type = "volume"
+    tags = {
+      Name = "web-asg-root"
+      Role = "web"
+    }
+  }
+
+  user_data = base64encode(templatefile("${path.module}/web_userdata.sh.tftpl", {
+    db1_ip         = aws_instance.server["db"].private_ip
+    mysql_user     = local.mysql_user
+    mysql_password = var.mysql_password
+  }))
+}
+
+resource "aws_autoscaling_group" "web" {
+  name                      = "gritt-web-asg"
+  min_size                  = 2
+  desired_capacity          = 2
+  max_size                  = 4
+  vpc_zone_identifier       = [aws_subnet.public_a.id, aws_subnet.public_b.id]
+  target_group_arns         = [aws_lb_target_group.web.arn]
+  health_check_type         = "ELB"
+  health_check_grace_period = 360
+  default_instance_warmup   = 180
+
+  launch_template {
+    id      = aws_launch_template.web.id
+    version = aws_launch_template.web.latest_version
+  }
+
+  instance_refresh {
+    strategy = "Rolling"
+    preferences {
+      min_healthy_percentage = 50
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [desired_capacity]
+  }
+}
+
+# ---------------------------------------------------------------------
+# 8. AUTO SCALING POLICIES (Target Tracking: CPU + ALB Requests)
+# ---------------------------------------------------------------------
+
+resource "aws_autoscaling_policy" "web_cpu" {
+  name                      = "gritt-web-cpu-target"
+  autoscaling_group_name    = aws_autoscaling_group.web.name
+  policy_type               = "TargetTrackingScaling"
+  estimated_instance_warmup = 180
+
+  target_tracking_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ASGAverageCPUUtilization"
+    }
+    target_value = 50.0
+  }
+}
+
+resource "aws_autoscaling_policy" "web_requests" {
+  name                      = "gritt-web-requests-target"
+  autoscaling_group_name    = aws_autoscaling_group.web.name
+  policy_type               = "TargetTrackingScaling"
+  estimated_instance_warmup = 180
+
+  target_tracking_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ALBRequestCountPerTarget"
+      resource_label         = "${aws_lb.web.arn_suffix}/${aws_lb_target_group.web.arn_suffix}"
+    }
+    target_value = 50.0
+  }
+}
+
+# ---------------------------------------------------------------------
+# 9. ANSIBLE INVENTORY & ALB VARS
+# ---------------------------------------------------------------------
+
 resource "local_file" "inventory" {
   filename = "${path.module}/../inventory"
   content  = join("\n", [for role, server in aws_instance.server : "[${role}]\n${role}1 ansible_host=${server.public_ip}\n"])
 }
 
+resource "local_file" "alb_vars" {
+  filename = "${path.module}/../alb_vars.yaml"
+  content  = "alb_dns_name: ${aws_lb.web.dns_name}\n"
+}
 
 # ---------------------------------------------------------------------
-# 8. OUTPUTS
-# Printed after apply, and anytime with: terraform output
+# 10. OUTPUTS
 # ---------------------------------------------------------------------
 
-# For you and Ansible, connecting from outside AWS.
+output "alb_url" {
+  value = "http://${aws_lb.web.dns_name}"
+}
+
 output "public_ips" {
   value = { for role, server in aws_instance.server : role => server.public_ip }
 }
 
-# For the servers to reach each other inside the VPC.
 output "private_ips" {
   value = { for role, server in aws_instance.server : role => server.private_ip }
 }

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Builds the image, creates the servers, configures them, and runs tests.
+# Builds the image (unless --skip-build is passed), creates the VPC, ALB,
+# Auto Scaling Group (2-4 web VMs with ProxySQL + HAProxy + Docker AGAMA),
+# db1, and deploy1, configures db1/deploy1 with Ansible, and runs test.yaml.
 # Run from the repo folder.
 set -e
 
@@ -19,8 +21,13 @@ if [ -z "$ANSIBLE_VAULT_PASSWORD_FILE" ]; then
   fi
 fi
 
-# Check vault password right away before building
-ansible localhost -i localhost, -c local -e @group_vars/services.yaml -m debug -a "msg=ok" > /dev/null
+# Read MySQL password from Ansible Vault for Web ASG user_data (fails fast if vault password is wrong)
+TF_VAR_mysql_password=$(ansible localhost -i localhost, -c local -e @group_vars/services.yaml -m debug -a "msg={{ mysql_password }}" | grep '"msg":' | sed 's/.*"msg": "\(.*\)"/\1/')
+if [ -z "$TF_VAR_mysql_password" ]; then
+  echo "Failed to decrypt mysql_password from group_vars/services.yaml"
+  exit 1
+fi
+export TF_VAR_mysql_password
 
 if [ ! -f terraform/terraform.tfvars ]; then
   my_ip=$(curl -s https://checkip.amazonaws.com)
@@ -36,7 +43,7 @@ fi
 terraform -chdir=terraform init
 terraform -chdir=terraform apply -auto-approve
 
-echo "Waiting for SSH on all hosts..."
+echo "Waiting for SSH on db1 and deploy1..."
 attempts=0
 until ansible all -m wait_for_connection -a "timeout=10" > /dev/null 2>&1; do
   attempts=$((attempts + 1))

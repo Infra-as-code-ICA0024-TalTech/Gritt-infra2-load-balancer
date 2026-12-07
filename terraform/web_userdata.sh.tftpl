@@ -1,0 +1,156 @@
+#!/bin/bash
+set -euxo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y docker.io haproxy prometheus-node-exporter prometheus-haproxy-exporter
+
+systemctl enable --now docker
+systemctl enable --now prometheus-node-exporter
+
+docker network create agama-net || true
+
+# 1. ProxySQL container: splits SELECT (hostgroup 20) vs writes (hostgroup 10)
+#    With 1 DB server (db1), both hostgroups point to db1; adding a read replica
+#    later only requires adding it to hostgroup 20.
+cat >/etc/proxysql.cnf <<'EOF'
+datadir="/var/lib/proxysql"
+
+admin_variables=
+{
+    admin_credentials="admin:admin"
+    mysql_ifaces="0.0.0.0:6032"
+}
+
+mysql_variables=
+{
+    threads=2
+    max_connections=256
+    interfaces="0.0.0.0:6033"
+    monitor_username="${mysql_user}"
+    monitor_password="${mysql_password}"
+    monitor_connect_interval=2000
+    monitor_ping_interval=2000
+    monitor_read_only_interval=2000
+    server_version="8.0.39"
+}
+
+mysql_servers =
+(
+    {
+        address="${db1_ip}"
+        port=3306
+        hostgroup=10
+        max_connections=100
+        comment="db1 primary (writes)"
+    },
+    {
+        address="${db1_ip}"
+        port=3306
+        hostgroup=20
+        max_connections=100
+        comment="db1 reads (add replicas here later)"
+    }
+)
+
+mysql_users =
+(
+    {
+        username="${mysql_user}"
+        password="${mysql_password}"
+        default_hostgroup=10
+        active=1
+    }
+)
+
+mysql_query_rules =
+(
+    {
+        rule_id=10
+        active=1
+        match_pattern="^SELECT .* FOR UPDATE"
+        destination_hostgroup=10
+        apply=1
+    },
+    {
+        rule_id=20
+        active=1
+        match_pattern="^SELECT"
+        destination_hostgroup=20
+        apply=1
+    }
+)
+EOF
+chmod 644 /etc/proxysql.cnf
+
+docker rm -f proxysql || true
+docker run -d \
+  --name proxysql \
+  --network agama-net \
+  --restart unless-stopped \
+  -v /etc/proxysql.cnf:/etc/proxysql.cnf:ro \
+  -p 127.0.0.1:6032:6032 \
+  -p 127.0.0.1:6033:6033 \
+  -p 6070:6070 \
+  proxysql/proxysql:2.7.3
+
+# 2. Build and run 2 AGAMA containers talking to local ProxySQL (:6033)
+mkdir -p /opt/agama
+curl -fsSL https://raw.githubusercontent.com/hudolejev/agama/main/agama.py -o /opt/agama/agama.py
+curl -fsSL https://raw.githubusercontent.com/hudolejev/agama/main/Dockerfile -o /opt/agama/Dockerfile
+docker build -t agama /opt/agama
+
+for i in 1 2; do
+  docker rm -f "agama$i" || true
+  docker run -d \
+    --name "agama$i" \
+    --network agama-net \
+    --restart unless-stopped \
+    -p "127.0.0.1:$((8000 + i)):8000" \
+    -e "AGAMA_DATABASE_URI=mysql+pymysql://${mysql_user}:${mysql_password}@proxysql:6033/agama" \
+    agama
+done
+
+# 3. HAProxy on port 80 balancing across the 2 local AGAMA containers behind AWS ALB
+cat >/etc/haproxy/haproxy.cfg <<'EOF'
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    log global
+    mode http
+    option httplog
+    option dontlognull
+    timeout connect 5000
+    timeout client  50000
+    timeout server  50000
+
+frontend agama_http
+    bind *:80
+    http-response set-header X-Served-By "%H"
+    default_backend agama_containers
+
+frontend stats
+    bind 127.0.0.1:8088
+    stats enable
+    stats uri /stats
+
+backend agama_containers
+    balance roundrobin
+    option httpchk GET /
+    server agama1 127.0.0.1:8001 check
+    server agama2 127.0.0.1:8002 check
+EOF
+
+echo 'ARGS="--haproxy.scrape-uri=http://localhost:8088/stats;csv"' >/etc/default/prometheus-haproxy-exporter
+
+systemctl enable --now haproxy prometheus-haproxy-exporter
+systemctl restart haproxy prometheus-haproxy-exporter

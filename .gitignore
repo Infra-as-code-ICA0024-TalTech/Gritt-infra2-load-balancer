@@ -1,0 +1,9 @@
+.idea
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+.vault_pass.tmp
+alb_vars.yaml
+inventory
+

@@ -1,5 +1,5 @@
 ---
-- name: Verify base services and internal DNS on all servers
+- name: Verify base services and internal DNS on fixed servers (db1, deploy1)
   hosts: all
   tasks:
     - name: Check SSH and node exporter services are active
@@ -9,7 +9,7 @@
         - prometheus-node-exporter
       changed_when: false
 
-    - name: Verify internal DNS resolves all servers
+    - name: Verify internal DNS resolves fixed servers
       ansible.builtin.command: "getent hosts {{ item }}.{{ master_zone }}"
       loop: "{{ groups['all'] }}"
       changed_when: false
@@ -32,38 +32,29 @@
         port: 3306
         timeout: 5
 
-- name: Verify web application, HAProxy, and database connectivity
-  hosts: web_servers
+- name: Verify AWS ALB and Auto-Scaled Web VMs (HAProxy + Docker AGAMA + ProxySQL -> MySQL)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
   tasks:
-    - name: Check docker, haproxy, nginx, and exporters are active
-      ansible.builtin.command: "systemctl is-active {{ item }}"
-      loop:
-        - docker
-        - haproxy
-        - prometheus-haproxy-exporter
-        - nginx
-        - prometheus-nginx-exporter
-      changed_when: false
+    - name: Load generated ALB DNS name
+      ansible.builtin.include_vars: alb_vars.yaml
 
-    - name: Check AGAMA container ports and HAProxy port 88 are listening
-      ansible.builtin.wait_for:
-        host: 127.0.0.1
-        port: "{{ item }}"
-        timeout: 15
-      loop: "{{ ([88] + (range(8001, 8001 + agama_containers) | list)) }}"
-
-    - name: Check web server can reach MySQL via internal DNS
-      ansible.builtin.wait_for:
-        host: "{{ mysql_host }}"
-        port: 3306
-        timeout: 5
-
-    - name: Check AGAMA HTTP endpoint via Nginx + HAProxy returns 200
+    - name: Wait for ALB endpoint to return HTTP 200 from auto-scaled Web VMs
       ansible.builtin.uri:
-        url: "http://{{ ansible_host }}/"
+        url: "http://{{ alb_dns_name }}/"
         status_code: 200
-      delegate_to: localhost
-      become: false
+      register: alb_check
+      retries: 30
+      delay: 10
+      until: alb_check.status == 200
+
+    - name: Verify X-Served-By header is returned by Web VM HAProxy
+      ansible.builtin.assert:
+        that:
+          - alb_check.x_served_by is defined
+          - alb_check.x_served_by | length > 0
 
 - name: Verify Prometheus monitoring and authentication
   hosts: prometheus_servers

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Deletes the servers and the network, then the golden images and their snapshots.
+# Deletes the ALB, Auto Scaling Group, servers, and network,
+# then deregisters golden images and deletes their snapshots.
 # Run from the repo folder.
 set -e
 
@@ -8,9 +9,9 @@ export AWS_DEFAULT_REGION=eu-north-1
 if [ -d terraform/.terraform ] || [ -f terraform/terraform.tfstate ]; then
   terraform -chdir=terraform init
   if [ -f terraform/terraform.tfvars ]; then
-    terraform -chdir=terraform destroy -auto-approve
+    terraform -chdir=terraform destroy -auto-approve -var="mysql_password=dummy"
   else
-    terraform -chdir=terraform destroy -auto-approve -var="my_ip=127.0.0.1/32"
+    terraform -chdir=terraform destroy -auto-approve -var="my_ip=127.0.0.1/32" -var="mysql_password=dummy"
   fi
 fi
 
