@@ -15,12 +15,6 @@
     roles:
       - dns_clients
 
-  - name: install docker, agama containers, and haproxy
-    hosts: web_servers
-    roles:
-      - docker
-      - agama
-      - haproxy
   - name: install nginx with needed configs on servers
     hosts: nginx_servers
     roles:

@@ -1,25 +1,10 @@
-log_format agama '$status $request_method $request_uri $request_time';
-
 server {
     listen 80 default_server;
     server_name _;
-    {% if inventory_hostname in groups['web_servers'] %}
-    location / {
-        proxy_pass http://127.0.0.1:88;
-        proxy_set_header Host $http_host;
-        access_log /var/log/nginx/access.log;
-        access_log /var/log/nginx/agama.log agama;
-    }
 
-    location = /favicon.ico {
-        access_log off;
-        return 404;
-    }
-    {% else %}
     location / {
         return 404;
     }
-    {% endif %}
 
     {% if inventory_hostname in groups['prometheus_servers'] %}
     location /prometheus {

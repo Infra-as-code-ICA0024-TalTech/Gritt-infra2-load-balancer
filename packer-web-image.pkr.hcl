@@ -4,24 +4,32 @@ packer {
     ansible = { source = "github.com/hashicorp/ansible", version = ">= 1.1.0" }
   }
 }
-source "amazon-ebs" "golden-image-German" {
+
+locals {
+  ssh_port = yamldecode(file("group_vars/all.yaml")).ssh_port
+}
+
+source "amazon-ebs" "web-image-German" {
   region        = "eu-north-1"
   instance_type = "t3.micro"
   ssh_username  = "ubuntu"
-  ami_name      = "golden-image-German-${formatdate("YYYYMMDDhhmmss", timestamp())}"
+  ssh_port      = local.ssh_port
+  ami_name      = "web-image-German-${formatdate("YYYYMMDDhhmmss", timestamp())}"
+
   source_ami_filter {
-    owners      = ["099720109477"]
+    owners      = ["self"]
     most_recent = true
     filters = {
-      name = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
+      name = "golden-image-German-*"
     }
   }
 }
+
 build {
-  sources = ["source.amazon-ebs.golden-image-German"]
+  sources = ["source.amazon-ebs.web-image-German"]
 
   provisioner "ansible" {
-    playbook_file = "site.yaml"
+    playbook_file = "web-image.yaml"
     user          = "ubuntu"
   }
 }

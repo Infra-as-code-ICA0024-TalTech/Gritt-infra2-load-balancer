@@ -91,7 +91,7 @@
       become: false
       no_log: true
 
-    - name: Wait for all Prometheus scrape targets to be up
+    - name: Wait for all Prometheus scrape targets (including ASG web_node and web_haproxy) to be up
       ansible.builtin.uri:
         url: "http://{{ ansible_host }}/prometheus/api/v1/targets"
         url_username: "{{ prometheus_user }}"
@@ -102,13 +102,15 @@
       become: false
       no_log: true
       register: prom_targets
-      retries: 6
-      delay: 5
+      retries: 15
+      delay: 10
       until:
         - prom_targets.status == 200
         - prom_targets.json.status == 'success'
         - prom_targets.json.data.activeTargets | length > 0
         - prom_targets.json.data.activeTargets | selectattr('health', 'ne', 'up') | list | length == 0
+        - prom_targets.json.data.activeTargets | selectattr('labels.job', 'equalto', 'web_node') | list | length >= 2
+        - prom_targets.json.data.activeTargets | selectattr('labels.job', 'equalto', 'web_haproxy') | list | length >= 2
 
 - name: Verify Grafana dashboard server and authentication
   hosts: grafana_servers

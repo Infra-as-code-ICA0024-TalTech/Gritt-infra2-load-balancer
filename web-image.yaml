@@ -1,0 +1,6 @@
+---
+- name: Bake Web AMI (Docker, pinned AGAMA image, ProxySQL image, HAProxy, exporters, AWS CLI)
+  hosts: all
+  become: true
+  roles:
+    - web_image

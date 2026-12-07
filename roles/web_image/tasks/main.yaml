@@ -1,0 +1,135 @@
+---
+- name: Update APT cache
+  ansible.builtin.apt:
+    update_cache: yes
+    cache_valid_time: 86400
+
+- name: Install web stack packages
+  ansible.builtin.apt:
+    name:
+      - docker.io
+      - python3-docker
+      - haproxy
+      - prometheus-node-exporter
+      - prometheus-haproxy-exporter
+      - unzip
+    state: present
+
+- name: Check if AWS CLI v2 is installed
+  ansible.builtin.command: aws --version
+  register: aws_cli_check
+  changed_when: false
+  failed_when: false
+
+- name: Download AWS CLI v2 bundle
+  ansible.builtin.get_url:
+    url: https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+    dest: /tmp/awscliv2.zip
+    mode: '0644'
+  when: aws_cli_check.rc != 0
+
+- name: Install AWS CLI v2
+  ansible.builtin.shell: |
+    unzip -qo /tmp/awscliv2.zip -d /tmp
+    /tmp/aws/install --update
+    rm -rf /tmp/aws /tmp/awscliv2.zip
+  when: aws_cli_check.rc != 0
+
+- name: Enable and start Docker and node exporter
+  ansible.builtin.service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - docker
+    - prometheus-node-exporter
+
+- name: Create AGAMA directory
+  ansible.builtin.file:
+    path: /opt/agama
+    state: directory
+    mode: '0755'
+
+- name: Download pinned AGAMA source files
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/hudolejev/agama/{{ agama_version }}/{{ item }}"
+    dest: "/opt/agama/{{ item }}"
+    mode: '0644'
+  loop:
+    - agama.py
+    - Dockerfile
+
+- name: Build AGAMA Docker image into AMI
+  community.docker.docker_image:
+    name: agama
+    tag: "{{ agama_version[:7] }}"
+    source: build
+    build:
+      path: /opt/agama
+    force_source: true
+
+- name: Tag AGAMA image as latest
+  community.docker.docker_image:
+    name: "agama:{{ agama_version[:7] }}"
+    repository: agama:latest
+    source: local
+
+- name: Pre-pull pinned ProxySQL Docker image into AMI
+  community.docker.docker_image:
+    name: "proxysql/proxysql:{{ proxysql_version }}"
+    source: pull
+
+- name: Configure HAProxy for local AGAMA containers
+  ansible.builtin.copy:
+    dest: /etc/haproxy/haproxy.cfg
+    mode: '0644'
+    content: |
+      global
+          log /dev/log local0
+          log /dev/log local1 notice
+          chroot /var/lib/haproxy
+          stats socket /run/haproxy/admin.sock mode 660 level admin
+          stats timeout 30s
+          user haproxy
+          group haproxy
+          daemon
+
+      defaults
+          log global
+          mode http
+          option httplog
+          option dontlognull
+          timeout connect 5000
+          timeout client  50000
+          timeout server  50000
+
+      frontend agama_http
+          bind *:80
+          http-response set-header X-Served-By "%H"
+          default_backend agama_containers
+
+      frontend stats
+          bind 127.0.0.1:8088
+          stats enable
+          stats uri /stats
+
+      backend agama_containers
+          balance roundrobin
+          option httpchk GET /
+          server agama1 127.0.0.1:8001 check
+          server agama2 127.0.0.1:8002 check
+
+- name: Configure Prometheus HAProxy exporter
+  ansible.builtin.copy:
+    dest: /etc/default/prometheus-haproxy-exporter
+    mode: '0644'
+    content: |
+      ARGS="--haproxy.scrape-uri=http://localhost:8088/stats;csv"
+
+- name: Enable HAProxy and HAProxy exporter
+  ansible.builtin.service:
+    name: "{{ item }}"
+    enabled: true
+  loop:
+    - haproxy
+    - prometheus-haproxy-exporter

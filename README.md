@@ -1,6 +1,6 @@
 # Gritt-infra2-load-balancer (Lab 2)
 
-Continuation of Lab 1 adding **AWS Application Load Balancer (ALB)**, **Auto Scaling Group (`2–4` Web VMs across 2 Availability Zones)**, **Scaling Policies**, and **ProxySQL** in front of MySQL—all reusing the Lab 1 Golden AMI.
+Continuation of Lab 1 adding **AWS Application Load Balancer (ALB)**, **Auto Scaling Group (`2–4` private Web VMs across 2 Availability Zones)**, **Target Tracking Scaling Policies**, **baked Web AMI with pinned AGAMA**, **SSM Parameter Store + IAM Roles**, **ProxySQL**, and **Prometheus EC2 auto-discovery (`ec2_sd_configs`)**.
 
 ## Architecture
 
@@ -8,75 +8,69 @@ Continuation of Lab 1 adding **AWS Application Load Balancer (ALB)**, **Auto Sca
 flowchart LR
     Users["You / Internet"] -- "HTTP :80 (public)" --> ALB["AWS ALB<br/>(gritt-alb-sg)"]
 
-    subgraph VPC["AWS VPC 10.0.0.0/16 (eu-north-1a + eu-north-1b)"]
-        subgraph ASG["Web Auto Scaling Group (min=2, desired=2, max=4)"]
-            W1["Web VM #1 (AZ-a)<br/>HAProxy :80 -> Docker AGAMA x2 -> ProxySQL :6033"]
-            W2["Web VM #2 (AZ-b)<br/>HAProxy :80 -> Docker AGAMA x2 -> ProxySQL :6033"]
+    subgraph VPC["AWS VPC 10.0.0.0/16"]
+        subgraph PUB["Public Subnets (10.0.1.0/24, 10.0.2.0/24)"]
+            ALB
+            DB["db1 (AZ-a, gritt-db-sg)<br/>MySQL :3306 + Bind9 DNS :53"]
+            DEP["deploy1 (AZ-a, gritt-deploy-sg)<br/>Nginx :80 -> Prometheus + Grafana"]
         end
 
-        DB["db1 (Fixed, AZ-a)<br/>MySQL :3306 + Bind9 DNS :53"]
-        DEP["deploy1 (Fixed, AZ-a)<br/>Nginx :80 -> Prometheus + Grafana"]
+        subgraph PRIV["Private Subnets (10.0.11.0/24, 10.0.12.0/24 — No Public IPs, No SSH)"]
+            subgraph ASG["Web Auto Scaling Group (min=2, desired=2, max=4, gritt-web-sg)"]
+                W1["Web VM #1 (AZ-a)<br/>HAProxy :80 -> AGAMA x2 -> ProxySQL :6033"]
+                W2["Web VM #2 (AZ-b)<br/>HAProxy :80 -> AGAMA x2 -> ProxySQL :6033"]
+            end
+            SSM["SSM VPC Interface Endpoint<br/>(com.amazonaws.eu-north-1.ssm :443)"]
+        end
 
-        W1 & W2 -- "SQL via ProxySQL -> :3306" --> DB
-        DEP -. "scrapes exporters" .-> DB & DEP
+        W1 & W2 -- "SQL :3306 (web_sg -> db_sg)" --> DB
+        W1 & W2 -. "Read /gritt/mysql_password :443" .-> SSM
+        DEP -. "ec2_sd_configs scrapes :9100 & :9101" .-> W1 & W2
     end
 
-    ALB -- "HTTP :80 (chained SG only)" --> W1 & W2
+    ALB -- "HTTP :80 (alb_sg -> web_sg)" --> W1 & W2
 ```
 
-### What Runs Where
+### Key Design & Security Controls
 
-- **AWS ALB (`aws_lb.web`):** Public HTTP `:80` front door across `eu-north-1a` (`10.0.1.0/24`) and `eu-north-1b` (`10.0.2.0/24`), using `least_outstanding_requests`, `drop_invalid_header_fields = true`, and `GET /` HTTP `200` health checks.
-- **2 Auto-Scaled Web VMs (`aws_autoscaling_group.web`, scales `2 -> 4`):**
-  - Launched from your **Lab 1 Golden AMI** via `aws_launch_template.web` (`IMDSv2`, encrypted `gp3` root disk).
-  - Self-configured on first boot by `cloud-init` (`terraform/web_userdata.sh.tftpl`):
-    - **HAProxy (`:80`):** Accepts traffic **only from the ALB Security Group** (never directly from the internet!), balances across 2 local Docker AGAMA containers (`:8001`, `:8002`), and sets `X-Served-By: <hostname>`.
-    - **Docker AGAMA (`agama1`, `agama2`):** Connects to local `ProxySQL` on `proxysql:6033`.
-    - **ProxySQL (`:6033`, Docker container):** Connection pools and splits writes (`hostgroup 10`) vs `SELECT` reads (`hostgroup 20`), routing to `db1` now and ready for read replicas in `hostgroup 20`.
-  - **Scaling Policies:** Target Tracking on both average CPU (`50%`) and ALB requests per target (`50 req/min/VM`), with `ignore_changes = [desired_capacity]` and `instance_refresh` for zero-downtime rolling updates.
-- **1 Fixed SQL & DNS Server (`db1`):** MySQL (`:3306`, VPC-only, `mysql_native_password` for ProxySQL) + Bind9 DNS (`pied.piper`) + exporters (`:9100`, `:9104`, `:9119`), configured by `services.yaml`.
-- **1 Fixed Monitoring Server (`deploy1`):** Nginx `:80` reverse-proxying Grafana (anonymous access disabled) and Prometheus (HTTP Basic Auth required) + exporters (`:9100`, `:9113`), configured by `services.yaml`.
-
-## Files
-
-- `packer-gold-image.pkr.hcl` - Lab 1 golden AMI template (`source_ami_filter`, Ubuntu 24.04)
-- `terraform/main.tf` - 2-AZ VPC, chained SGs, ALB + Target Group + Listener, Launch Template, Auto Scaling Group, Target Tracking policies, `db1` & `deploy1`
-- `terraform/web_userdata.sh.tftpl` - `cloud-init` startup script for auto-scaled Web VMs (ProxySQL + Docker AGAMA + HAProxy)
-- `terraform/terraform.tfvars.example` - template for `my_ip` (SSH `:2222` access only; `0.0.0.0/0` rejected)
-- `services.yaml` - configures fixed servers (`db1`, `deploy1`)
-- `test.yaml` - verifies `db1`, `deploy1`, Grafana/Prometheus auth (`401`/`200`), and live AWS ALB (`200` + `X-Served-By`)
-- `full_provision.sh` - single command to provision and verify the entire stack (pass `--skip-build` to reuse the existing Lab 1 AMI!)
-- `full_deprovision.sh` - destroys all Terraform resources, deregisters golden AMIs, and deletes their snapshots
+- **Baked Web AMI (`packer-web-image.pkr.hcl` -> `web-image-German-*`):**
+  - Built directly on top of Lab 1's base AMI (`golden-image-German-*`).
+  - Pre-installs Docker, HAProxy, Prometheus exporters, and AWS CLI v2, pre-pulls `proxysql/proxysql:2.7.3`, and pre-builds AGAMA pinned to Git commit `be1afee5f12a1ec7142d677f2a3e2255c3ef2d9c`.
+- **Zero Plaintext Secrets in Terraform / Launch Template / Logs:**
+  - `full_provision.sh` decrypts `mysql_password` from Ansible Vault and writes it to AWS SSM Parameter Store (`/gritt/mysql_password`, KMS-encrypted `SecureString`).
+  - Web VMs assume `gritt-web-role` (least-privilege `ssm:GetParameter` on `/gritt/mysql_password` only) and fetch it at boot via the private SSM VPC Interface Endpoint—without `set -x` logging.
+- **Private Web VMs + Tight Security Groups:**
+  - Web ASG VMs live in private subnets with **no public IP** and **no SSH (`:2222`)**.
+  - Every security group (`alb`, `web`, `db`, `deploy`, `ssm_endpoint`) allows only exact required ports from exact source security groups (no broad `10.0.0.0/16` allow-all rules).
+  - ProxySQL metrics (`:6070`) and admin (`:6032`) are bound to `127.0.0.1` only.
+- **Automatic Monitoring Discovery (`ec2_sd_configs`):**
+  - `deploy1` assumes `gritt-deploy-role` (read-only `ec2:DescribeInstances`) so Prometheus automatically discovers and scrapes `:9100` (`web_node`) and `:9101` (`web_haproxy`) on every running `Role = web` / `Name = web-asg` instance as it scales `2 -> 4 -> 2`.
+- **Lab 1 Isolation on Cleanup:**
+  - `full_deprovision.sh` deregisters only `web-image-German-*` AMIs and deletes `/gritt/mysql_password`, leaving Lab 1's `golden-image-German-*` AMI intact.
 
 ## Quick Start
 
-If you **already built your Golden AMI in Lab 1** (reusing Lab 1 AMI):
+Requires Lab 1's `golden-image-German-*` AMI to already exist in AWS `eu-north-1`.
 
 ```bash
-./full_provision.sh --skip-build
-```
-
-To also build a fresh Golden AMI first:
-
-```bash
+# Build the Lab 2 Web AMI, store secret in SSM, apply Terraform, run Ansible & tests:
 ./full_provision.sh
+
+# Reuse an already-built web-image-German-* AMI (skip Packer):
+./full_provision.sh --skip-build
 ```
 
 ## Live Demo Commands
 
-After provisioning completes, print the URLs:
-
 ```bash
 terraform -chdir=terraform output
-```
 
-1. **Prove load balancing across both Web VMs** (watch `X-Served-By` alternate between AZ-a and AZ-b hostnames):
-   ```bash
-   for i in 1 2 3 4; do curl -sI "$(terraform -chdir=terraform output -raw alb_url)/" | grep -i x-served-by; done
-   ```
-2. **Open AGAMA in your browser:** `http://<alb_url>/` (add an item -> saved via ProxySQL into `db1` -> visible from every Web VM!).
-3. **Prove self-healing:** Terminate one `web-asg` instance in AWS Console -> keep refreshing `alb_url` (zero downtime) -> ASG automatically launches a replacement VM.
-4. **Trigger live Scale-Out (`2 -> 4` VMs):** Send >50 requests/min per VM against `alb_url` (e.g. `ab -n 500 -c 10 "$(terraform -chdir=terraform output -raw alb_url)/"`).
+# 1. Prove load balancing across AZ-a and AZ-b Web VMs:
+for i in 1 2 3 4; do curl -sI "$(terraform -chdir=terraform output -raw alb_url)/" | grep -i x-served-by; done
+
+# 2. Trigger scale-out (2 -> 4 VMs) with k6 (>50 req/min/VM):
+ALB_URL="$(terraform -chdir=terraform output -raw alb_url)/" k6 run loadtest.js
+```
 
 ## Cleanup
 
