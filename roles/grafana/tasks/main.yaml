@@ -51,6 +51,8 @@
     mode: "0644"
   loop:
     - main.json
+    - web-asg-containers.json
+    - db-dns-infra.json
 
 - name: dashboard provider config
   ansible.builtin.template:

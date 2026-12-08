@@ -16,6 +16,8 @@ if [ -d terraform/.terraform ] || [ -f terraform/terraform.tfstate ]; then
 fi
 
 aws ssm delete-parameter --name /gritt/mysql_password 2>/dev/null || true
+aws iam delete-role-policy --role-name gritt-web-role --policy-name gritt-web-ssm-read-policy 2>/dev/null || true
+aws iam delete-role-policy --role-name gritt-deploy-role --policy-name gritt-deploy-prometheus-ec2-sd 2>/dev/null || true
 
 for ami in $(aws ec2 describe-images --owners self --filters "Name=name,Values=web-image-German-*" --query "Images[].ImageId" --output text); do
   snapshots=$(aws ec2 describe-images --image-ids "$ami" --query "Images[0].BlockDeviceMappings[].Ebs.SnapshotId" --output text)

@@ -1,6 +1,6 @@
 # Gritt-infra2-load-balancer (Lab 2)
 
-Continuation of Lab 1 adding **AWS Application Load Balancer (ALB)**, **Auto Scaling Group (`2–4` private Web VMs across 2 Availability Zones)**, **Target Tracking Scaling Policies**, **baked Web AMI with pinned AGAMA**, **SSM Parameter Store + IAM Roles**, **ProxySQL**, and **Prometheus EC2 auto-discovery (`ec2_sd_configs`)**.
+Continuation of Lab 1 adding **AWS Application Load Balancer (ALB)**, **Auto Scaling Group (`2–4` private Web VMs across 2 Availability Zones)**, **1-min CloudWatch Step Scaling (CPU >50% out / <20% in)**, **baked Web AMI with pinned AGAMA**, **SSM Parameter Store + IAM Roles**, **ProxySQL**, and **Prometheus EC2 auto-discovery (`ec2_sd_configs`)**.
 
 ## Architecture
 
@@ -15,7 +15,7 @@ flowchart LR
             DEP["deploy1 (AZ-a, gritt-deploy-sg)<br/>Nginx :80 -> Prometheus + Grafana"]
         end
 
-        subgraph PRIV["Private Subnets (10.0.11.0/24, 10.0.12.0/24 — No Public IPs, No SSH)"]
+        subgraph PRIV["Private Subnets (10.0.11.0/24, 10.0.12.0/24 — No Public IPs, SSH only via deploy1 ProxyJump)"]
             subgraph ASG["Web Auto Scaling Group (min=2, desired=2, max=4, gritt-web-sg)"]
                 W1["Web VM #1 (AZ-a)<br/>HAProxy :80 -> AGAMA x2 -> ProxySQL :6033"]
                 W2["Web VM #2 (AZ-b)<br/>HAProxy :80 -> AGAMA x2 -> ProxySQL :6033"]
@@ -40,17 +40,17 @@ flowchart LR
   - `full_provision.sh` decrypts `mysql_password` from Ansible Vault and writes it to AWS SSM Parameter Store (`/gritt/mysql_password`, KMS-encrypted `SecureString`).
   - Web VMs assume `gritt-web-role` (least-privilege `ssm:GetParameter` on `/gritt/mysql_password` only) and fetch it at boot via the private SSM VPC Interface Endpoint—without `set -x` logging.
 - **Private Web VMs + Tight Security Groups:**
-  - Web ASG VMs live in private subnets with **no public IP** and **no SSH (`:2222`)**.
+  - Web ASG VMs live in private subnets with **no public IP**; SSH (`:2222`) is reachable **only** via `deploy1` ProxyJump (`gritt-deploy-sg -> gritt-web-sg`).
   - Every security group (`alb`, `web`, `db`, `deploy`, `ssm_endpoint`) allows only exact required ports from exact source security groups (no broad `10.0.0.0/16` allow-all rules).
   - ProxySQL metrics (`:6070`) and admin (`:6032`) are bound to `127.0.0.1` only.
 - **Automatic Monitoring Discovery (`ec2_sd_configs`):**
-  - `deploy1` assumes `gritt-deploy-role` (read-only `ec2:DescribeInstances`) so Prometheus automatically discovers and scrapes `:9100` (`web_node`) and `:9101` (`web_haproxy`) on every running `Role = web` / `Name = web-asg` instance as it scales `2 -> 4 -> 2`.
+  - `deploy1` assumes `gritt-deploy-role` (read-only `ec2:DescribeInstances`) so Prometheus automatically discovers and scrapes `:9100` (`web_node`) and `:9101` (`web_haproxy`) on every running `Role = web` / `Name = gritt-web-asg` instance as it scales `2 -> 4 -> 2`.
 - **Lab 1 Isolation on Cleanup:**
   - `full_deprovision.sh` deregisters only `web-image-German-*` AMIs and deletes `/gritt/mysql_password`, leaving Lab 1's `golden-image-German-*` AMI intact.
 
 ## Quick Start
 
-Requires Lab 1's `golden-image-German-*` AMI to already exist in AWS `eu-north-1`.
+Reuses Lab 1's `golden-image-German-*` AMI if present in AWS `eu-north-1` (or builds it automatically if missing).
 
 ```bash
 # Build the Lab 2 Web AMI, store secret in SSM, apply Terraform, run Ansible & tests:
@@ -68,7 +68,7 @@ terraform -chdir=terraform output
 # 1. Prove load balancing across AZ-a and AZ-b Web VMs:
 for i in 1 2 3 4; do curl -sI "$(terraform -chdir=terraform output -raw alb_url)/" | grep -i x-served-by; done
 
-# 2. Trigger scale-out (2 -> 4 VMs) with k6 (>50 req/min/VM):
+# 2. Trigger scale-out (2 -> 4 VMs) with k6 (>50% CPU):
 ALB_URL="$(terraform -chdir=terraform output -raw alb_url)/" k6 run loadtest.js
 ```
 

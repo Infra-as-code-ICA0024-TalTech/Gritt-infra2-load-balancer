@@ -29,8 +29,6 @@ variable "fixed_servers" {
   default = ["db", "deploy"]
 }
 
-data "aws_caller_identity" "current" {}
-
 locals {
   all_vars         = yamldecode(file("${path.module}/../group_vars/all.yaml"))
   ssh_port         = local.all_vars.ssh_port
@@ -205,6 +203,13 @@ resource "aws_security_group" "web" {
     security_groups = [aws_security_group.deploy.id]
   }
 
+  ingress {
+    from_port       = local.ssh_port
+    to_port         = local.ssh_port
+    protocol        = "tcp"
+    security_groups = [aws_security_group.deploy.id]
+  }
+
   egress {
     from_port   = 0
     to_port     = 0
@@ -308,109 +313,6 @@ resource "aws_vpc_endpoint" "ssm" {
   }
 }
 
-# IAM roles & policies (least-privilege per server type):
-# - Web VMs can ONLY read /gritt/mysql_password from SSM Parameter Store.
-# - deploy1 can ONLY list EC2 instances (ec2:DescribeInstances) for Prometheus.
-# - db1 gets NO IAM role at all.
-
-# IAM Role for Auto-Scaled Web VMs
-resource "aws_iam_role" "web" {
-  name = "gritt-web-role"
-
-  # Trust policy: ONLY AWS EC2 instances are allowed to wear this role.
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Principal = {
-          Service = "ec2.amazonaws.com"
-        }
-        Action = "sts:AssumeRole"
-      }
-    ]
-  })
-}
-
-# Inline permission policy attached to gritt-web-role:
-# - Statement 1: Allow reading ONLY the single /gritt/mysql_password SSM secret.
-# - Statement 2: Allow KMS decryption ONLY when called via SSM in eu-north-1
-#                (needed because /gritt/mysql_password is an encrypted SecureString).
-resource "aws_iam_role_policy" "web_ssm" {
-  name = "gritt-web-ssm-read-policy"
-  role = aws_iam_role.web.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["ssm:GetParameter"]
-        Resource = "arn:aws:ssm:eu-north-1:${data.aws_caller_identity.current.account_id}:parameter${local.ssm_param_name}"
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["kms:Decrypt"]
-        Resource = "*"
-        Condition = {
-          StringEquals = {
-            "kms:ViaService" = "ssm.eu-north-1.amazonaws.com"
-          }
-        }
-      }
-    ]
-  })
-}
-
-# Instance Profile: the container AWS uses to attach an IAM Role onto an EC2 VM.
-resource "aws_iam_instance_profile" "web" {
-  name = "gritt-web-profile"
-  role = aws_iam_role.web.name
-}
-
-#  IAM Role for Monitoring Server
-resource "aws_iam_role" "deploy" {
-  name = "gritt-deploy-role"
-
-  # Trust policy: ONLY EC2 instances can assume this role.
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Principal = {
-          Service = "ec2.amazonaws.com"
-        }
-        Action = "sts:AssumeRole"
-      }
-    ]
-  })
-}
-
-# Inline permission policy attached to gritt-deploy-role:
-# Grants read-only ec2:DescribeInstances so Prometheus ec2_sd_configs can
-# discover private IPs of running Web ASG VMs (cannot read SSM secrets or modify EC2).
-resource "aws_iam_role_policy" "deploy_ec2_sd" {
-  name = "gritt-deploy-prometheus-ec2-sd"
-  role = aws_iam_role.deploy.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["ec2:DescribeInstances"]
-        Resource = "*"
-      }
-    ]
-  })
-}
-
-resource "aws_iam_instance_profile" "deploy" {
-  name = "gritt-deploy-profile"
-  role = aws_iam_role.deploy.name
-}
-
 resource "aws_instance" "server" {
   for_each = var.fixed_servers
 
@@ -418,7 +320,7 @@ resource "aws_instance" "server" {
   instance_type          = "t3.micro"
   subnet_id              = aws_subnet.public_a.id
   vpc_security_group_ids = [each.key == "db" ? aws_security_group.db.id : aws_security_group.deploy.id]
-  iam_instance_profile   = each.key == "deploy" ? aws_iam_instance_profile.deploy.name : null
+  iam_instance_profile   = each.key == "deploy" ? "gritt-deploy-profile" : null
 
   metadata_options {
     http_endpoint = "enabled"
@@ -461,10 +363,10 @@ resource "aws_lb_target_group" "web" {
     port                = "traffic-port"
     protocol            = "HTTP"
     matcher             = "200"
-    interval            = 15
-    timeout             = 5
+    interval            = 5
+    timeout             = 3
     healthy_threshold   = 2
-    unhealthy_threshold = 2
+    unhealthy_threshold = 3
   }
 }
 
@@ -485,8 +387,12 @@ resource "aws_launch_template" "web" {
   instance_type          = "t3.micro"
   vpc_security_group_ids = [aws_security_group.web.id]
 
+  monitoring {
+    enabled = true
+  }
+
   iam_instance_profile {
-    name = aws_iam_instance_profile.web.name
+    name = "gritt-web-profile"
   }
 
   metadata_options {
@@ -507,7 +413,7 @@ resource "aws_launch_template" "web" {
   tag_specifications {
     resource_type = "instance"
     tags = {
-      Name = "web-asg"
+      Name = "gritt-web-asg"
       Role = "web"
     }
   }
@@ -515,7 +421,7 @@ resource "aws_launch_template" "web" {
   tag_specifications {
     resource_type = "volume"
     tags = {
-      Name = "web-asg-root"
+      Name = "gritt-web-asg-root"
       Role = "web"
     }
   }
@@ -537,7 +443,7 @@ resource "aws_autoscaling_group" "web" {
   target_group_arns         = [aws_lb_target_group.web.arn]
   health_check_type         = "ELB"
   health_check_grace_period = 120
-  default_instance_warmup   = 90
+  default_instance_warmup   = 60
 
   launch_template {
     id      = aws_launch_template.web.id
@@ -558,33 +464,55 @@ resource "aws_autoscaling_group" "web" {
   depends_on = [aws_vpc_endpoint.ssm]
 }
 
-resource "aws_autoscaling_policy" "web_cpu" {
-  name                      = "gritt-web-cpu-target"
+resource "aws_autoscaling_policy" "web_scale_out" {
+  name                      = "gritt-web-scale-out"
   autoscaling_group_name    = aws_autoscaling_group.web.name
-  policy_type               = "TargetTrackingScaling"
-  estimated_instance_warmup = 90
+  policy_type               = "StepScaling"
+  adjustment_type           = "ChangeInCapacity"
+  estimated_instance_warmup = 60
 
-  target_tracking_configuration {
-    predefined_metric_specification {
-      predefined_metric_type = "ASGAverageCPUUtilization"
-    }
-    target_value = 50.0
+  step_adjustment {
+    scaling_adjustment          = 2
+    metric_interval_lower_bound = 0
   }
 }
 
-resource "aws_autoscaling_policy" "web_requests" {
-  name                      = "gritt-web-requests-target"
-  autoscaling_group_name    = aws_autoscaling_group.web.name
-  policy_type               = "TargetTrackingScaling"
-  estimated_instance_warmup = 90
+resource "aws_cloudwatch_metric_alarm" "web_cpu_high" {
+  alarm_name          = "gritt-web-cpu-high"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = 50
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.web.name }
+  alarm_actions       = [aws_autoscaling_policy.web_scale_out.arn]
+}
 
-  target_tracking_configuration {
-    predefined_metric_specification {
-      predefined_metric_type = "ALBRequestCountPerTarget"
-      resource_label         = "${aws_lb.web.arn_suffix}/${aws_lb_target_group.web.arn_suffix}"
-    }
-    target_value = 50.0
+resource "aws_autoscaling_policy" "web_scale_in" {
+  name                   = "gritt-web-scale-in"
+  autoscaling_group_name = aws_autoscaling_group.web.name
+  policy_type            = "StepScaling"
+  adjustment_type        = "ChangeInCapacity"
+
+  step_adjustment {
+    scaling_adjustment          = -1
+    metric_interval_upper_bound = 0
   }
+}
+
+resource "aws_cloudwatch_metric_alarm" "web_cpu_low" {
+  alarm_name          = "gritt-web-cpu-low"
+  comparison_operator = "LessThanThreshold"
+  evaluation_periods  = 3
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = 20
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.web.name }
+  alarm_actions       = [aws_autoscaling_policy.web_scale_in.arn]
 }
 
 resource "local_file" "inventory" {
